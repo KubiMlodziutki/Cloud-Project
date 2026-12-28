@@ -1,118 +1,96 @@
 # Enterprise Knowledge Platform
 
-This project implements a small RAG pipeline with local Python, Databricks Free
-Edition serverless compute, Unity Catalog managed storage, and Snowflake.
+Search a collection of documents by meaning and trace each match back to its source page. The sample query, **“How do I secure access to S3?”**, runs against an [AWS security guide](data/sample_docs/aws-caf-security-perspective.pdf) included in the repository.
 
-The active no-AWS flow is:
+[Run locally](#local-demo) · [Explore the pipeline](#architecture) · [Check data quality](#data-quality) · [Set up the cloud workflow](#cloud-workflow)
 
-```text
-sample PDF -> Unity Catalog volume -> Databricks parse -> chunk -> embeddings
-           -> local Parquet download -> local Snowflake transfer -> vector search
+## Architecture
+
+The local demo ranks passages in memory and can send them to Ollama for answer generation. The cloud workflow separates document processing in **Databricks** from vector search in **Snowflake**. A Parquet export lets you inspect and validate the data between the two systems.
+
+```mermaid
+flowchart TD
+    D["Source documents"] --> L["Local Python pipeline"]
+    D --> S["Databricks / PySpark"]
+    L --> R["Rank passages by cosine similarity"]
+    R --> P["Source pages and scores"]
+    R -->|Optional| O["Local answer with Ollama"]
+    S --> T["Parse pages and split text"]
+    T --> E["Generate embeddings"]
+    E --> F["Parquet export"]
+    F --> V["Local validation and load"]
+    V --> W["Snowflake staging table"]
+    W --> X["Vector search in Snowflake"]
 ```
 
-The legacy AWS S3 Terraform and ingestion code remain available under
-`terraform/aws` and `src/ekp/ingest`, but they are not required by this workflow.
+| Stage | Implementation | What to look for |
+| --- | --- | --- |
+| Parse and split | [Parser](src/ekp/parsing/parsers.py) and [chunker](src/ekp/processing/chunking.py) | Document names, page numbers and deterministic chunk IDs |
+| Embed | [Sentence Transformers](src/ekp/embeddings/embedder.py) | Normalized embeddings with `BAAI/bge-small-en-v1.5` by default |
+| Validate and load | [Transfer script](scripts/transfer-databricks-to-snowflake.py) and [Snowflake writes](src/ekp/storage/snowflake.py) | Checks before staging and conversion to `VECTOR(FLOAT, 384)` |
+| Retrieve | [Python retrieval](src/ekp/local/pipeline.py) and [Snowflake SQL](sql/snowflake/004_semantic_search_example.sql) | Cosine similarity and ranked passages |
 
-## 1. Local environment
+## Local demo
 
-Use Python 3.12 from PowerShell:
+Use Python 3.12 and PowerShell from the repository root. The first run downloads the embedding model unless it is already cached. You can run retrieval without cloud accounts or an LLM.
 
 ```powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-Copy-Item .env.example .env
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe .\scripts\run-local.py "How do I secure access to S3?" --top-k 3
 ```
 
-Run local tests and the cloud-free RAG pipeline:
+The CLI prints up to three matches with the document name, page number, similarity score and a text preview. Pass `--docs` to search another directory. To generate an answer as well, start Ollama with the configured model available (default `llama3.1`) and add `--ollama`.
+
+## Data quality
+
+Run the [test suite](tests) locally. The live integration test is opt-in.
 
 ```powershell
-.\scripts\test-local.ps1 -q
-.\scripts\run-local.ps1 "How do I secure access to S3?"
+.\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
-## 2. Snowflake infrastructure
+- **Before loading**, the transfer script checks required columns, rejects empty exports and verifies that every embedding has 384 values. Use `--expected-document` to require a specific source file.
+- **After loading**, the [integration test](tests/test_cloud_integration.py) reconciles the sample PDF's chunk count between Parquet and Snowflake. It also checks embedding dimensions in the export and verifies that the minimum vector self-distance in Snowflake is approximately zero.
 
-Create a Snowflake trial account and fill the Snowflake values in `.env` for the
-local transfer. Supply Terraform credentials as environment variables so the
-password is not committed:
+The count check covers the sample document. It does not compare the contents of every row or measure retrieval quality.
+
+## Cloud workflow
+
+Use an isolated development environment. The transfer below **replaces the contents of both target tables by default**. Cloud services may incur charges.
+
+### 1. Prepare Snowflake
+
+The [Snowflake Terraform module](terraform/snowflake) defines the database, schema, tables, warehouse, resource monitor and access role. Its defaults include a 60-second auto-suspend interval and a one-credit monthly warehouse quota with a suspension trigger at 90%.
+
+Use Terraform 1.6 or later. Supply the organization, account, user, password and role through the [module inputs](terraform/snowflake/variables.tf) using your environment's secret management. Review the plan before applying it.
 
 ```powershell
-$env:TF_VAR_snowflake_organization_name = "organization"
-$env:TF_VAR_snowflake_account_name = "account"
-$env:TF_VAR_snowflake_user = "terraform-user"
-$env:TF_VAR_snowflake_password = Read-Host "Snowflake password"
-$env:TF_VAR_snowflake_role = "ACCOUNTADMIN"
-
 terraform -chdir=terraform/snowflake init
 terraform -chdir=terraform/snowflake validate
 terraform -chdir=terraform/snowflake plan -out snowflake.tfplan
 terraform -chdir=terraform/snowflake apply snowflake.tfplan
 ```
 
-Terraform provisions:
+For the Python loader, configure the connection using [the example environment file](.env.example) and [application settings](src/ekp/config.py). Keep credentials and Terraform state private. Use an account with the appropriate role and grants.
 
-- `EKP_DB.RAG`;
-- `RAW_DOCUMENT_CHUNKS_STG` and `DOCUMENT_CHUNKS`;
-- an initially suspended `XSMALL` warehouse with 60-second auto-suspend;
-- a one-credit monthly resource monitor with immediate suspension at 90%;
-- the restricted `EKP_ROLE` and its grants.
+### 2. Run the document jobs in Databricks
 
-The table resource is currently a preview feature in the Snowflake Terraform
-provider and is explicitly enabled in `provider.tf`.
+Make the repository's `src` directory and Python dependencies available to the Spark runtime. Use a separate input and output directory for each job. Each stage accepts `--input-path` and `--output-path` and defaults to overwriting its output.
 
-## 3. Databricks Free Edition infrastructure
+| Order | Job | Input | Output |
+| --- | --- | --- | --- |
+| 1 | [Parse documents](jobs/databricks/01_parse_documents.py) | Source files | Pages in Parquet |
+| 2 | [Split pages](jobs/databricks/02_chunk_documents.py) | Pages | Overlapping text chunks in Parquet |
+| 3 | [Generate embeddings](jobs/databricks/03_generate_embeddings.py) | Chunks | Chunks with embeddings in Parquet |
 
-Create a Free Edition workspace and install current Terraform and Databricks CLI
-versions. Authenticate interactively with OAuth:
+Configure these three tasks manually for the export workflow. The [Databricks Terraform job](terraform/databricks/job.tf) describes a separate four-task configuration with a direct Snowflake load. It references an undefined cluster resource and uses different script names. The [download helper](scripts/download-databricks-export.ps1) also expects a `gold_export_path` output that the module does not define. For the workflow here, copy the third job's Parquet output to `data/export/gold/` yourself.
 
-```powershell
-databricks auth login --host "https://YOUR-WORKSPACE" --profile ekp-free
-databricks current-user me --profile ekp-free
-$env:TF_VAR_databricks_host = "https://YOUR-WORKSPACE"
-```
+The [AWS infrastructure](terraform/aws) and [S3 uploader](src/ekp/ingest/upload_to_s3.py) provide a separate ingestion option. Neither is required for the local demo.
 
-Free Edition normally provides an existing catalog and schema. Defaults are
-`workspace.default`; override them when the names shown in Catalog Explorer are
-different:
+### 3. Load the export and verify it
 
-```powershell
-$env:TF_VAR_catalog_name = "workspace"
-$env:TF_VAR_schema_name = "default"
-```
-
-Deploy the managed volume, source files, sample PDF, and three-task serverless job:
-
-```powershell
-terraform -chdir=terraform/databricks init
-terraform -chdir=terraform/databricks validate
-terraform -chdir=terraform/databricks plan -out databricks.tfplan
-terraform -chdir=terraform/databricks apply databricks.tfplan
-```
-
-Run it:
-
-```powershell
-$jobId = terraform -chdir=terraform/databricks output -raw job_id
-databricks jobs run-now $jobId --profile ekp-free
-```
-
-The job has exactly three serverless tasks: parse, chunk, and embeddings. It uses
-`STANDARD` performance mode and a batch size of 16 to favor efficient test runs.
-Free Edition has daily fair-use quotas and restricted outbound network access. The
-embedding task must be able to download the configured model; if its model host is
-blocked, upload a compatible model or dependency artifact to the volume instead.
-
-## 4. Local Databricks-to-Snowflake transfer
-
-After the job succeeds, download the gold Parquet files:
-
-```powershell
-.\scripts\download-databricks-export.ps1
-```
-
-Load them into Snowflake and require continuity of the supplied sample document:
+Confirm that your connection targets the intended test database. The default load truncates the staging and vector tables. The `--append` option retains existing rows and can introduce duplicates on repeated runs.
 
 ```powershell
 .\.venv\Scripts\python.exe .\scripts\transfer-databricks-to-snowflake.py `
@@ -120,34 +98,19 @@ Load them into Snowflake and require continuity of the supplied sample document:
   --expected-document aws-caf-security-perspective.pdf
 ```
 
-The command validates the export schema and every 384-dimensional embedding,
-truncates both test tables, inserts staging rows, and casts valid arrays into
-Snowflake vectors. Pass `--append` only when duplicate rows are acceptable.
-
-## 5. Cross-system integration test
-
-After download and transfer, run the opt-in live test:
+Run the integration test in the same environment with the sample document loaded.
 
 ```powershell
 $env:RUN_CLOUD_INTEGRATION = "1"
-.\scripts\test-local.ps1 -m cloud_integration -vv
+try {
+    .\.venv\Scripts\python.exe -m pytest tests/test_cloud_integration.py -v
+} finally {
+    Remove-Item Env:RUN_CLOUD_INTEGRATION
+}
 ```
 
-It confirms that the same sample PDF exists in the downloaded Databricks gold
-artifact and Snowflake, that row counts match, that embeddings have 384 dimensions,
-and that Snowflake can execute vector distance operations. Normal unit-test runs
-skip this live test.
+To try the [SQL search example](sql/snowflake/004_semantic_search_example.sql), insert a query vector from the same model into the temporary table before running the ranking query.
 
-## 6. Cost cleanup
+### 4. Clean up
 
-Snowflake compute automatically suspends after 60 seconds, but verify it after the
-test. When the environment is disposable, review and apply destroy plans:
-
-```powershell
-terraform -chdir=terraform/databricks plan -destroy
-terraform -chdir=terraform/snowflake plan -destroy
-```
-
-Databricks Free Edition is quota-limited rather than billed. Snowflake trial credits
-are consumed while its warehouse runs, so keep the dataset small and retain the
-short auto-suspend and resource-monitor settings.
+Check that the warehouse has suspended and stop any compute you started manually. For disposable Snowflake resources, inspect the proposed deletions with `terraform -chdir=terraform/snowflake plan -destroy` before deciding whether to remove them.
