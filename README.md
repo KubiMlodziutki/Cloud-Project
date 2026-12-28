@@ -84,7 +84,23 @@ Make the repository's `src` directory and Python dependencies available to the S
 | 2 | [Split pages](jobs/databricks/02_chunk_documents.py) | Pages | Overlapping text chunks in Parquet |
 | 3 | [Generate embeddings](jobs/databricks/03_generate_embeddings.py) | Chunks | Chunks with embeddings in Parquet |
 
-Configure these three tasks manually for the export workflow. The [Databricks Terraform job](terraform/databricks/job.tf) describes a separate four-task configuration with a direct Snowflake load. It references an undefined cluster resource and uses different script names. The [download helper](scripts/download-databricks-export.ps1) also expects a `gold_export_path` output that the module does not define. For the workflow here, copy the third job's Parquet output to `data/export/gold/` yourself.
+The [Terraform module](terraform/databricks) creates a managed volume, uploads the sample PDF and Python sources, and defines a serverless job with three tasks. Use an existing Unity Catalog catalog and schema where you can create volumes. The job needs access to its Python dependencies and embedding model. Override `TF_VAR_embedding_model` with an accessible model path if needed. Use a model with 384 output dimensions.
+
+Authenticate using the Databricks CLI, then review the plan before applying. Use a dedicated test workspace and fresh paths. Check the [input defaults](terraform/databricks/variables.tf) for your workspace. If you have existing state, review any replacements carefully. The old cluster and fourth task are no longer part of this module.
+
+```powershell
+$env:TF_VAR_databricks_host = "https://YOUR-WORKSPACE"
+$env:DATABRICKS_CONFIG_PROFILE = "ekp-free"
+databricks auth login --host $env:TF_VAR_databricks_host --profile ekp-free
+terraform -chdir=terraform/databricks init
+terraform -chdir=terraform/databricks validate
+terraform -chdir=terraform/databricks plan -out databricks.tfplan
+terraform -chdir=terraform/databricks apply databricks.tfplan
+$jobId = terraform -chdir=terraform/databricks output -raw job_id
+databricks jobs run-now $jobId --profile ekp-free
+```
+
+After the job succeeds, run `.\scripts\download-databricks-export.ps1 -Profile ekp-free` with a fresh destination. The helper uses the `gold_export_path` Terraform output. The fourth Python script supports a separate direct-load workflow and is not part of the serverless job.
 
 The [AWS infrastructure](terraform/aws) and [S3 uploader](src/ekp/ingest/upload_to_s3.py) provide a separate ingestion option. Neither is required for the local demo.
 
@@ -114,3 +130,4 @@ To try the [SQL search example](sql/snowflake/004_semantic_search_example.sql), 
 ### 4. Clean up
 
 Check that the warehouse has suspended and stop any compute you started manually. For disposable Snowflake resources, inspect the proposed deletions with `terraform -chdir=terraform/snowflake plan -destroy` before deciding whether to remove them.
+
